@@ -56,7 +56,7 @@ jobs:
           sha256sum "$src"
           mkdir input source
           (cd input && rpm2cpio "../$src" | cpio -id --quiet --no-absolute-filenames)
-          mapfile -t archives < <(find input -type f -name 'ps3stor*.tar.gz')
+          mapfile -t archives < <(find input -type f -name 'kmod-ps3stor-*.tar.gz')
           [[ ${#archives[@]} == 1 ]] || { echo "Expected a single ps3stor source tarball"; ls -R input; exit 1; }
           if grep -Eiq '^[[:space:]]*Patch[0-9]*:' input/*.spec; then echo "Source package needs patch review"; exit 1; fi
           tar -xzf "${archives[0]}" -C source --no-same-owner
