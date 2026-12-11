@@ -1,0 +1,208 @@
+name: Build R3428 storage test
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/r3428-208.yml'
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - name: Build and boot test ISO
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export LC_ALL=C
+          out="$GITHUB_WORKSPACE/result"
+          mkdir -p "$out"
+          exec > >(tee "$out/build.log") 2>&1
+          trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
+          work=$(mktemp -d)
+          cd "$work"
+          kernel=5.15.0-208-generic
+          abi=5.15.0-208
+          version=5.15.0-208.218
+          src=kmod-ps3stor-5.10.134~19.1-2.7.1.10~1.al8.src.rpm
+          base=https://mirrors.aliyun.com/alinux/3/plus/source/SRPMS/kernels
+          echo "[1/5] Prepare Ubuntu build tools and exact target headers"
+          sudo apt-get -q update
+          sudo apt-get -yq --no-install-recommends install build-essential gcc-11 libelf-dev libssl-dev \
+              rpm2cpio cpio kmod busybox-static grub-common grub-pc-bin grub-efi-amd64-bin \
+              xorriso mtools dosfstools qemu-system-x86 seabios
+          # Prefer the normal signed archive. A dated signed snapshot also retains superseded ABIs.
+          cat > "$work/snapshot.list" <<'APT'
+          deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261211T000000Z/ jammy main
+          deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261211T000000Z/ jammy-updates main
+          deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261211T000000Z/ jammy-security main
+          APT
+          mkdir debs
+          cd debs
+          pkgs=("linux-headers-$abi=$version" "linux-headers-$kernel=$version" "linux-image-$kernel=$version" "linux-modules-$kernel=$version" "linux-modules-extra-$kernel=$version")
+          if ! apt-get download "${pkgs[@]}"; then
+              chmod 755 "$work"
+              snap=(-o "Dir::Etc::sourcelist=$work/snapshot.list" -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$work/lists")
+              mkdir -p "$work/lists/partial"
+              sudo apt-get "${snap[@]}" update
+              apt-get "${snap[@]}" download "${pkgs[@]}"
+          fi
+          sudo apt-get install -yq ./linux-headers-*.deb
+          hdr="/usr/src/linux-headers-$kernel"
+          test -s "$hdr/Module.symvers"
+          cd "$work"
+          echo "[2/5] Extract public source and compile in a clean directory"
+          curl --proto '=https' -fsSL --retry 3 "$base/$src" -o "$src"
+          sha256sum "$src"
+          mkdir input source
+          (cd input && rpm2cpio "../$src" | cpio -id --quiet --no-absolute-filenames)
+          mapfile -t archives < <(find input -type f -name 'ps3stor*.tar.gz')
+          [[ ${#archives[@]} == 1 ]] || { echo "Expected a single ps3stor source tarball"; ls -R input; exit 1; }
+          if grep -Eiq '^[[:space:]]*Patch[0-9]*:' input/*.spec; then echo "Source package needs patch review"; exit 1; fi
+          tar -xzf "${archives[0]}" -C source --no-same-owner
+          mapfile -t trees < <(find source -mindepth 1 -maxdepth 1 -type d)
+          [[ ${#trees[@]} == 1 ]]
+          tree=$(realpath "${trees[0]}")
+          # A packaged binary cannot satisfy the build check.
+          find "$tree" -type f \( -name '*.o' -o -name '*.ko' \) -delete
+          make -j2 -C "$hdr" M="$tree" CC=gcc-11 modules
+          mapfile -t modules < <(find "$tree" -name ps3stor.ko -type f)
+          [[ ${#modules[@]} == 1 ]]
+          ko=${modules[0]}
+          modinfo "$ko"
+          [[ $(modinfo -F vermagic "$ko" | cut -d' ' -f1) == "$kernel" ]]
+          modinfo -F alias "$ko" | grep -i 'pci:v00001ff2d000030a2'
+          echo "[3/5] Resolve dependencies using only target kernel packages"
+          root="$work/root"
+          ram="$work/ram"
+          mkdir -p "$root" "$ram"/{dev,sys,proc,drivers,bin}
+          for pkg in debs/linux-{image,modules}-*.deb; do dpkg-deb -x "$pkg" "$root"; done
+          install -Dm644 "$ko" "$root/lib/modules/$kernel/updates/ps3stor.ko"
+          depmod -b "$root" "$kernel"
+          for driver in sd_mod ps3stor; do
+              modprobe -C /dev/null -d "$root" -S "$kernel" --show-depends "$driver"
+          done > module-dependencies.txt
+          awk '!seen[$0]++' module-dependencies.txt > load-order.txt
+          cat load-order.txt
+          i=0
+          while read -r op file rest; do
+              case "$op" in
+                  builtin) continue ;;
+                  insmod) ;;
+                  *) echo "Unexpected dependency record: $op"; exit 1 ;;
+              esac
+              [[ "$file" == "$root/"* ]]
+              ((i+=1))
+              baseko=$(basename "$file" | sed -E 's/\.(xz|zst|gz)$//')
+              dest=$(printf '%s/drivers/%03d-%s' "$ram" "$i" "$baseko")
+              case "$file" in
+                  *.xz) xz -dc "$file" > "$dest" ;;
+                  *.zst) zstd -dc "$file" > "$dest" ;;
+                  *.gz) gzip -dc "$file" > "$dest" ;;
+                  *.ko) cp "$file" "$dest" ;;
+                  *) exit 1 ;;
+              esac
+              fw=$(modinfo -F firmware "$dest")
+              [[ -z "$fw" ]] || { echo "Additional firmware must be supplied: $fw"; exit 1; }
+          done < load-order.txt
+          cmp "$ko" "$ram"/drivers/*-ps3stor.ko
+          cp "$(command -v busybox)" "$ram/bin/busybox"
+          for cmd in sh mount cat uname readlink dd insmod sleep dmesg grep tail; do
+              busybox --list | grep -Fx "$cmd" >/dev/null
+              ln -s busybox "$ram/bin/$cmd"
+          done
+          cat > "$ram/init" <<'INIT'
+          #!/bin/busybox sh
+          export PATH=/bin
+          mount -t devtmpfs devtmpfs /dev || exit 1
+          mount -t proc proc /proc || exit 1
+          mount -t sysfs sysfs /sys || exit 1
+          exec </dev/console >/dev/console 2>&1
+          
+          probe() {
+              bound=0
+              readable=0
+              failed=0
+              for controller in /sys/bus/pci/drivers/ps3stor/*:*; do
+                  [ -r "$controller/vendor" ] && [ -r "$controller/device" ] || continue
+                  [ "$(cat "$controller/vendor")/$(cat "$controller/device")" = "0x1ff2/0x30a2" ] || continue
+                  bound=$((bound+1))
+                  pci=$(readlink -f "$controller")
+                  for disk in /sys/block/*; do
+                      case "$(readlink -f "$disk")" in
+                          "$pci"/*)
+                              name=${disk##*/}
+                              node="/dev/$name"
+                              [ "$(cat "$disk/size")" -gt 0 ] || continue
+                              if [ -b "$node" ] && dd if="$node" of=/dev/null bs=512 count=1 2>/dev/null; then
+                                  readable=$((readable+1))
+                              else
+                                  failed=$((failed+1))
+                              fi ;;
+                      esac
+                  done
+              done
+              [ "$bound" -ge 2 ] && [ "$readable" -gt 0 ] && [ "$failed" -eq 0 ]
+          }
+          
+          run_test() {
+              echo "R3428 storage test | kernel $(uname -r)"
+              [ "$(uname -r)" = 5.15.0-208-generic ] || return 1
+              for module in /drivers/*.ko; do
+                  echo "Loading ${module##*/}"
+                  insmod "$module" || return 1
+              done
+              echo "PROBE_MODULES_LOADED"
+              if [ -c /dev/ttyS0 ]; then echo PROBE_MODULES_LOADED > /dev/ttyS0 || true; fi
+              tries=0
+              until probe; do
+                  tries=$((tries+1))
+                  [ "$tries" -lt 30 ] || break
+                  sleep 2
+              done
+              echo "Controllers bound: $bound | readable logical disks: $readable | read errors: $failed"
+              [ "$bound" -ge 2 ] && [ "$readable" -gt 0 ] && [ "$failed" -eq 0 ]
+          }
+          
+          if run_test; then
+              echo "STORAGE READ TEST PASSED"
+          else
+              echo "STORAGE READ TEST FAILED"
+              dmesg | grep -iE 'ps3stor|invalid module|unknown symbol' | tail -12
+          fi
+          echo "Test complete. Remove the test USB and reboot using the console."
+          while :; do sleep 3600; done
+          INIT
+          busybox sh -n "$ram/init"
+          chmod 755 "$ram/init"
+          echo "[4/5] Create a standalone BIOS/UEFI test ISO"
+          mkdir -p iso/boot/grub
+          (cd "$ram" && find . -print0 | cpio --null -o -H newc --owner=0:0 | gzip -1) > iso/boot/probe.img
+          cp "$root/boot/vmlinuz-$kernel" iso/boot/vmlinuz
+          cat > iso/boot/grub/grub.cfg <<'GRUB'
+          set timeout=1
+          set default=0
+          menuentry 'R3428 read-only storage test (208)' {
+              linux /boot/vmlinuz rdinit=/init console=ttyS0,115200 console=tty0 loglevel=3
+              initrd /boot/probe.img
+          }
+          GRUB
+          grub-mkrescue -o test.iso iso
+          echo "[5/5] Boot-smoke-test the actual ISO in QEMU"
+          # Init also emits a serial marker after it has loaded every module.
+          timeout_rc=0
+          timeout 120 qemu-system-x86_64 -machine pc,accel=tcg -cpu max -m 768 -boot d \
+              -cdrom test.iso -display none -serial file:qemu.log -nic none -no-reboot || timeout_rc=$?
+          [[ "$timeout_rc" == 0 || "$timeout_rc" == 124 ]]
+          grep -F 'PROBE_MODULES_LOADED' qemu.log >/dev/null || { cat qemu.log; echo "VM boot did not confirm module loading"; exit 1; }
+          cp "$ko" "$out/ps3stor.ko"
+          mv test.iso "$out/R3428-208-test.iso"
+          (cd "$out" && sha256sum ps3stor.ko R3428-208-test.iso > SHA256SUMS)
+          echo "BUILD AND VM MODULE LOAD PASSED. A physical controller test is still required."
+      - name: Upload result or diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: R3428-208-result
+          path: result/
+          if-no-files-found: error
